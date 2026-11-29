@@ -25,6 +25,7 @@
     #snapshotBox.show{display:block}#snapshotPreview{display:block;width:120px;height:140px;object-fit:contain;background:#e8ece9;border-radius:8px;margin-top:8px}
     .live-meta{display:flex;gap:7px;flex-wrap:wrap;margin-top:8px}.chip{font-size:11px;color:#d6e4f4;background:#1b2a3d;border:1px solid #30445d;border-radius:99px;padding:4px 8px}
     .actions{grid-template-columns:1fr 1fr}.actions button:last-child{grid-column:1/-1}
+    .route-panel{margin-top:12px}.route-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.route-grid button:last-child{grid-column:1/-1}.route-summary{display:none;margin-top:10px;padding:11px;border-radius:12px;background:#0d1a2a;border:1px solid #30445d}.route-summary.show{display:block}.route-summary strong{font-size:15px}.route-summary .details{display:flex;gap:12px;flex-wrap:wrap;margin-top:7px;color:var(--muted);font-size:12px}.route-note{font-size:11px;line-height:1.45;color:var(--muted);margin-top:8px}.mode-label{font-size:11px;color:#9fb0c4;margin-top:6px}.route-status{font-size:12px;color:#b9c9dc;margin-top:8px;min-height:18px}.route-btn{background:#1d5fbf!important}.danger-btn{background:#49303a!important}
     @media(min-width:600px){.actions{grid-template-columns:1fr 1fr 1fr}.actions button:last-child{grid-column:auto}}
     @media(min-width:600px){main{padding-top:24px}.actions{grid-template-columns:1fr 1fr 1fr}.actions button:last-child{grid-column:auto}}
   </style>
@@ -32,8 +33,8 @@
 <body>
 <main>
   <header class="top">
-    <div><h1>HIRO Maps Trial</h1><div class="sub">OpenStreetMap-style map → BLE → TFT 240×280</div></div>
-    <div class="pill">WEB TRIAL 0.3.0 LIVE GPS</div>
+    <div><h1>HIRO Maps Trial</h1><div class="sub">Live GPS · Pilih tujuan · Rute biru · BLE → TFT</div></div>
+    <div class="pill">WEB TRIAL 0.4.0 ROUTING</div>
   </header>
   <section class="panel" aria-live="polite">
     <div class="statusrow"><span><i id="bleDot" class="dot"></i>Bluetooth HIRO</span><b id="bleState">Belum tersambung</b></div>
@@ -47,6 +48,24 @@
     <div class="mapbadge">PETA LIVE · LOKASI HP</div>
     <div class="mapfoot">© OpenStreetMap · OpenMapTiles · OpenFreeMap</div>
   </div>
+  <section class="panel route-panel">
+    <div class="statusrow"><b>Routing & Tujuan</b><span id="originLabel" class="chip">Titik awal belum diatur</span></div>
+    <div class="mode-label">Pilih titik tujuan dengan mengaktifkan mode pilih tujuan, lalu sentuh lokasi pada peta.</div>
+    <div class="route-grid">
+      <button id="demoOriginBtn">Gunakan titik demo</button>
+      <button id="pickDestinationBtn">Pilih tujuan di peta</button>
+      <button id="routeBtn" class="route-btn" disabled>Hitung rute</button>
+      <button id="clearRouteBtn" class="danger-btn" disabled>Hapus rute</button>
+    </div>
+    <div id="destinationLabel" class="route-status">Tujuan: belum dipilih</div>
+    <div id="routeSummary" class="route-summary">
+      <div class="muted" style="font-size:11px">RUTE MOBIL · OSRM</div>
+      <strong id="nextTurnText">Menunggu rute</strong>
+      <div id="nextStreetText" class="muted" style="font-size:12px;margin-top:3px"></div>
+      <div class="details"><span id="routeDistance">Jarak: --</span><span id="routeDuration">Waktu: --</span></div>
+    </div>
+    <div class="route-note">Mode demo memakai titik awal tetap di pusat Bandung. Untuk lokasi aktual, tekan Ambil lokasi HP. Routing memakai server demo OSRM (best effort), dibatasi minimal 1 detik antar-permintaan.</div>
+  </section>
   <section class="panel" style="margin-top:12px">
     <div class="actions">
       <button id="connectBtn" class="primary">1. Hubungkan HIRO</button>
@@ -58,7 +77,7 @@
     <div class="progress"><i id="progressBar"></i></div>
     <div id="snapshotBox"><b>Preview gambar yang akan dikirim</b><div class="small">Periksa dulu apakah preview ini berisi peta, bukan putih kosong.</div><img id="snapshotPreview" alt="Preview snapshot peta"></div>
     <div id="log">Halaman siap. Tombol Bluetooth dan GPS tetap aktif walaupun library peta gagal dimuat.</div>
-    <div class="small">GPS Live memantau lokasi HP dan menggeser peta. Jika BLE tersambung, HIRO menerima snapshot peta otomatis maksimal satu kali setiap 12 detik dan hanya setelah posisi bergerak. Biarkan Chrome tetap terbuka dan layar HP menyala saat trial. Firmware receiver v0.2.4 menggunakan Write With Response + CRC32.</div>
+    <div class="small">GPS Live memantau lokasi HP. Untuk trial routing di dalam rumah, gunakan titik demo Bandung, pilih tujuan dengan tap pada peta, lalu Hitung rute. Routing memakai server demo OSRM dan tidak menjamin uptime. Jika BLE aktif, snapshot peta dengan garis rute dapat dikirim ke TFT. Firmware receiver v0.2.4 tetap digunakan.</div>
   </section>
 </main>
 <script>
@@ -78,6 +97,8 @@
   let liveWatchId = null, liveActive = false, livePending = false, liveTimer = null;
   let liveSending = false, manualSending = false, lastAutoSendAt = 0, wakeLock = null;
   let lastTftPosition = null;
+  let demoOriginActive = false, destinationPosition = null, routeGeoJson = null;
+  let routeOrigin = null, routeLastRequestAt = 0, pickingDestination = false;
 
   function bleConnected() { return !!(rxCharacteristic && gattServer && gattServer.connected); }
   function statusBle(ok, text) { setDot('bleDot', ok ? 'ok' : ''); $('bleState').textContent = text; refreshControls(); }
@@ -89,6 +110,7 @@
     $('sendBtn').disabled = !(connected && mapReady && currentPosition && !manualSending && !liveSending);
     $('startLiveBtn').disabled = !(connected && mapReady && !liveActive);
     $('stopLiveBtn').disabled = !liveActive;
+    $('routeBtn').disabled = !(currentPosition && destinationPosition);
   }
 
   async function loadMapLibreModule() {
@@ -143,6 +165,13 @@
       statusMap(false, 'Peta mengalami error'); log('Peta: ' + msg);
       console.warn('MapLibre error:', e && e.error ? e.error : e);
     });
+    map.on('click', e => {
+      if (!pickingDestination) return;
+      setDestination(e.lngLat.lng,e.lngLat.lat);
+      pickingDestination = false;
+      $('pickDestinationBtn').textContent = 'Pilih tujuan di peta';
+      $('pickDestinationBtn').classList.remove('primary');
+    });
   }
 
   function haversineMeters(a, b) {
@@ -169,6 +198,127 @@
     }
   }
 
+  const DEMO_ORIGIN = {lat:-6.9147, lon:107.6098}; // titik demo pusat Bandung, bukan lokasi aktual pengguna
+  const OSRM_BASE = 'https://router.project-osrm.org/route/v1/driving/';
+
+  function formatDistance(meters) {
+    if (!Number.isFinite(meters)) return '--';
+    return meters >= 1000 ? (meters / 1000).toFixed(1).replace('.', ',') + ' km' : Math.round(meters) + ' m';
+  }
+  function formatDuration(seconds) {
+    if (!Number.isFinite(seconds)) return '--';
+    const mins = Math.max(1, Math.round(seconds / 60));
+    if (mins < 60) return mins + ' menit';
+    const h = Math.floor(mins / 60), m = mins % 60;
+    return h + ' jam' + (m ? ' ' + m + ' menit' : '');
+  }
+  function maneuverLabel(step) {
+    const m = step && step.maneuver ? step.maneuver : {};
+    const mod = m.modifier || '';
+    const map = {
+      'uturn':'Putar balik', 'sharp right':'Belok tajam kanan', 'right':'Belok kanan',
+      'slight right':'Agak ke kanan', 'straight':'Lurus', 'slight left':'Agak ke kiri',
+      'left':'Belok kiri', 'sharp left':'Belok tajam kiri'
+    };
+    if (m.type === 'arrive') return 'Tiba di tujuan';
+    if (m.type === 'roundabout' || m.type === 'rotary') return 'Masuk bundaran';
+    if (m.type === 'merge') return 'Bergabung ke jalan';
+    if (m.type === 'fork') return 'Ambil cabang ' + (map[mod] || mod || 'jalan');
+    if (m.type === 'on ramp') return 'Masuk jalan tol / ramp';
+    if (m.type === 'off ramp') return 'Keluar jalan tol / ramp';
+    if (m.type === 'new name' || m.type === 'continue' || m.type === 'depart') return 'Lanjutkan perjalanan';
+    return map[mod] || (m.type ? m.type.replace(/_/g,' ') : 'Lanjutkan perjalanan');
+  }
+  function setDestination(lon, lat) {
+    destinationPosition = {lon, lat};
+    $('destinationLabel').textContent = `Tujuan dipilih: ${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+    if (mapReady) {
+      const feature = {type:'Feature',geometry:{type:'Point',coordinates:[lon,lat]},properties:{}};
+      if (map.getSource('hiro-destination')) map.getSource('hiro-destination').setData(feature);
+      else {
+        map.addSource('hiro-destination',{type:'geojson',data:feature});
+        map.addLayer({id:'hiro-destination-halo',type:'circle',source:'hiro-destination',paint:{'circle-radius':12,'circle-color':'#ea4335','circle-opacity':0.22}});
+        map.addLayer({id:'hiro-destination-dot',type:'circle',source:'hiro-destination',paint:{'circle-radius':6,'circle-color':'#e53935','circle-stroke-width':2.5,'circle-stroke-color':'#ffffff'}});
+      }
+    }
+    $('routeBtn').disabled = !currentPosition;
+    $('clearRouteBtn').disabled = false;
+    if (routeGeoJson) $('destinationLabel').textContent = `Tujuan berubah: ${lat.toFixed(5)}, ${lon.toFixed(5)}. Tekan Hitung ulang rute.`;
+    log('Titik tujuan dipilih. Tekan Hitung rute.');
+  }
+  function ensureRouteLayers() {
+    if (!map.getSource('hiro-route')) map.addSource('hiro-route',{type:'geojson',data:{type:'FeatureCollection',features:[]}});
+    const markerLayer = map.getLayer('hiro-destination-halo') ? 'hiro-destination-halo' : undefined;
+    if (!map.getLayer('hiro-route-casing')) map.addLayer({id:'hiro-route-casing',type:'line',source:'hiro-route',layout:{'line-join':'round','line-cap':'round'},paint:{'line-color':'#ffffff','line-width':9,'line-opacity':0.9}}, markerLayer);
+    if (!map.getLayer('hiro-route-line')) map.addLayer({id:'hiro-route-line',type:'line',source:'hiro-route',layout:{'line-join':'round','line-cap':'round'},paint:{'line-color':'#2878f0','line-width':5.5,'line-opacity':0.96}}, markerLayer);
+  }
+  async function calculateRoute() {
+    if (!currentPosition) throw new Error('Ambil lokasi HP atau gunakan titik demo dahulu.');
+    if (!destinationPosition) throw new Error('Pilih tujuan pada peta dahulu.');
+    const wait = 1100 - (Date.now() - routeLastRequestAt);
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve,wait));
+    routeLastRequestAt = Date.now();
+    const from = currentPosition, to = destinationPosition;
+    const url = OSRM_BASE + `${from.lon},${from.lat};${to.lon},${to.lat}?overview=full&geometries=geojson&steps=true&alternatives=false`;
+    $('routeBtn').disabled = true;
+    $('routeBtn').textContent = 'Menghitung...';
+    log('Meminta rute mobil dari server OSRM...');
+    try {
+      const response = await fetch(url,{headers:{'Accept':'application/json'}});
+      if (!response.ok) throw new Error(`Server routing HTTP ${response.status}`);
+      const data = await response.json();
+      if (data.code !== 'Ok' || !data.routes || !data.routes.length) throw new Error(data.message || 'Rute tidak ditemukan untuk dua titik tersebut.');
+      const route = data.routes[0];
+      routeGeoJson = {type:'FeatureCollection',features:[{type:'Feature',properties:{distance:route.distance,duration:route.duration},geometry:route.geometry}]};
+      ensureRouteLayers();
+      map.getSource('hiro-route').setData(routeGeoJson);
+      routeOrigin = {...from};
+      const coords = route.geometry.coordinates;
+      if (coords && coords.length) {
+        const bounds = coords.reduce((b,c)=>b.extend(c),new maplibregl.LngLatBounds(coords[0],coords[0]));
+        map.fitBounds(bounds,{padding:{top:65,bottom:50,left:35,right:35},duration:850,maxZoom:17});
+      }
+      const steps = route.legs && route.legs[0] ? route.legs[0].steps || [] : [];
+      let nextIndex = steps.findIndex(st => st.maneuver && st.maneuver.type !== 'depart' && st.maneuver.type !== 'arrive');
+      if (nextIndex < 0) nextIndex = steps.findIndex(st => st.maneuver && st.maneuver.type === 'arrive');
+      let toNext = 0;
+      if (nextIndex >= 0) for (let i=0;i<nextIndex;i++) toNext += steps[i].distance || 0;
+      const nextStep = nextIndex >= 0 ? steps[nextIndex] : null;
+      $('nextTurnText').textContent = nextStep ? `${maneuverLabel(nextStep)} · ${formatDistance(toNext)}` : 'Rute berhasil dibuat';
+      $('nextStreetText').textContent = nextStep && nextStep.name ? nextStep.name : 'Ikuti garis rute biru';
+      $('routeDistance').textContent = 'Jarak: ' + formatDistance(route.distance);
+      $('routeDuration').textContent = 'Waktu: ' + formatDuration(route.duration);
+      $('routeSummary').classList.add('show');
+      $('destinationLabel').textContent = `Tujuan: ${to.lat.toFixed(5)}, ${to.lon.toFixed(5)}`;
+      $('clearRouteBtn').disabled = false;
+      log('Rute berhasil dibuat. Garis biru ditampilkan. Kamu bisa kirim snapshot ke TFT.');
+      if (liveActive && bleConnected()) queueLiveSnapshot();
+    } finally {
+      $('routeBtn').textContent = 'Hitung / Perbarui rute';
+      $('routeBtn').disabled = !currentPosition || !destinationPosition;
+    }
+  }
+  function clearRoute() {
+    routeGeoJson = null; routeOrigin = null; destinationPosition = null;
+    if (mapReady) {
+      if (map.getSource('hiro-route')) map.getSource('hiro-route').setData({type:'FeatureCollection',features:[]});
+      if (map.getSource('hiro-destination')) map.getSource('hiro-destination').setData({type:'FeatureCollection',features:[]});
+    }
+    $('routeSummary').classList.remove('show');
+    $('destinationLabel').textContent = 'Tujuan: belum dipilih';
+    $('clearRouteBtn').disabled = true;
+    $('routeBtn').disabled = !currentPosition;
+    log('Rute dihapus. Pilih tujuan baru pada peta.');
+  }
+  function markRouteStaleIfNeeded() {
+    if (!routeOrigin || !currentPosition) return;
+    const moved = haversineMeters(routeOrigin,currentPosition);
+    if (moved > 35) {
+      $('destinationLabel').textContent = 'Posisi awal berubah ' + Math.round(moved) + ' m. Tekan Perbarui rute.';
+      $('routeBtn').disabled = !destinationPosition;
+    }
+  }
+
   function acceptPosition(pos, liveUpdate = false) {
     const coords = pos.coords;
     const next = {
@@ -179,6 +329,9 @@
     };
     const movedFromTft = lastTftPosition ? haversineMeters(lastTftPosition, next) : Infinity;
     currentPosition = next;
+    demoOriginActive = false;
+    $('originLabel').textContent = 'GPS HP';
+    markRouteStaleIfNeeded();
     statusGps(true, `±${Math.round(next.accuracy)} m`);
     $('accuracyChip').textContent = `Akurasi: ±${Math.round(next.accuracy)} m` ;
     $('speedChip').textContent = next.speed === null ? 'Kecepatan: --' : `Kecepatan: ${(next.speed * 3.6).toFixed(1)} km/jam` ;
@@ -437,6 +590,31 @@
     catch (err) { log('Gagal mengirim peta: ' + (err?.message || err)); refreshControls(); }
   });
 
+  $('demoOriginBtn').addEventListener('click', () => {
+    currentPosition = {...DEMO_ORIGIN,accuracy:0,speed:null,heading:null,timestamp:Date.now()};
+    demoOriginActive = true;
+    $('originLabel').textContent = 'Titik demo Bandung';
+    statusGps(true,'Titik demo');
+    $('accuracyChip').textContent = 'Sumber: titik demo';
+    $('speedChip').textContent = 'Kecepatan: simulasi';
+    if (mapReady) applyLocationToMap(true);
+    refreshControls();
+    $('routeBtn').disabled = !destinationPosition;
+    log('Titik awal demo ditetapkan di pusat Bandung. Pilih tujuan pada peta untuk mencoba routing tanpa keluar rumah.');
+  });
+  $('pickDestinationBtn').addEventListener('click', () => {
+    if (!mapReady) { log('Peta belum siap.'); return; }
+    pickingDestination = !pickingDestination;
+    $('pickDestinationBtn').textContent = pickingDestination ? 'Sentuh peta untuk pilih...' : 'Pilih tujuan di peta';
+    $('pickDestinationBtn').classList.toggle('primary',pickingDestination);
+    log(pickingDestination ? 'Mode pilih tujuan aktif. Sentuh titik tujuan pada peta.' : 'Mode pilih tujuan dibatalkan.');
+  });
+  $('routeBtn').addEventListener('click', async () => {
+    try { await calculateRoute(); }
+    catch (err) { log('Routing gagal: ' + (err?.message || err)); }
+  });
+  $('clearRouteBtn').addEventListener('click', clearRoute);
+
   // Load MapLibre v6 as an ES module. v6 no longer publishes a classic
   // dist/maplibre-gl.js UMD bundle; attempting that URL always fails.
   (async () => {
@@ -452,6 +630,7 @@
   })();
 
   refreshControls();
+  $('routeBtn').textContent = 'Hitung rute';
   if (!window.isSecureContext) log('Peringatan: halaman tidak berjalan pada HTTPS. BLE dan lokasi membutuhkan HTTPS.');
 })();
 </script>
