@@ -23,6 +23,9 @@
     .progress{height:5px;background:#263549;border-radius:99px;overflow:hidden;margin-top:8px}.progress>i{display:block;width:0;height:100%;background:var(--green);transition:width .15s}
     #snapshotBox{display:none;margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:12px;background:#0e1928}
     #snapshotBox.show{display:block}#snapshotPreview{display:block;width:120px;height:140px;object-fit:contain;background:#e8ece9;border-radius:8px;margin-top:8px}
+    .live-meta{display:flex;gap:7px;flex-wrap:wrap;margin-top:8px}.chip{font-size:11px;color:#d6e4f4;background:#1b2a3d;border:1px solid #30445d;border-radius:99px;padding:4px 8px}
+    .actions{grid-template-columns:1fr 1fr}.actions button:last-child{grid-column:1/-1}
+    @media(min-width:600px){.actions{grid-template-columns:1fr 1fr 1fr}.actions button:last-child{grid-column:auto}}
     @media(min-width:600px){main{padding-top:24px}.actions{grid-template-columns:1fr 1fr 1fr}.actions button:last-child{grid-column:auto}}
   </style>
 </head>
@@ -30,12 +33,14 @@
 <main>
   <header class="top">
     <div><h1>HIRO Maps Trial</h1><div class="sub">OpenStreetMap-style map → BLE → TFT 240×280</div></div>
-    <div class="pill">WEB TRIAL 0.2.5 SNAPSHOT FIX</div>
+    <div class="pill">WEB TRIAL 0.3.0 LIVE GPS</div>
   </header>
   <section class="panel" aria-live="polite">
     <div class="statusrow"><span><i id="bleDot" class="dot"></i>Bluetooth HIRO</span><b id="bleState">Belum tersambung</b></div>
     <div class="statusrow"><span><i id="gpsDot" class="dot"></i>Lokasi HP</span><b id="gpsState">Belum diambil</b></div>
     <div class="statusrow"><span><i id="mapDot" class="dot"></i>Mesin peta</span><b id="mapState">Memuat library...</b></div>
+    <div class="statusrow"><span><i id="liveDot" class="dot"></i>GPS Live</span><b id="liveState">Tidak aktif</b></div>
+    <div class="live-meta"><span id="accuracyChip" class="chip">Akurasi: --</span><span id="speedChip" class="chip">Kecepatan: --</span></div>
   </section>
   <div id="mapwrap">
     <div id="map"></div>
@@ -46,12 +51,14 @@
     <div class="actions">
       <button id="connectBtn" class="primary">1. Hubungkan HIRO</button>
       <button id="gpsBtn">2. Ambil lokasi HP</button>
-      <button id="sendBtn" disabled>3. Kirim peta ke TFT</button>
+      <button id="startLiveBtn" class="primary" disabled>3. Mulai GPS Live</button>
+      <button id="stopLiveBtn" disabled>4. Stop GPS Live</button>
+      <button id="sendBtn" disabled>5. Kirim snapshot manual</button>
     </div>
     <div class="progress"><i id="progressBar"></i></div>
     <div id="snapshotBox"><b>Preview gambar yang akan dikirim</b><div class="small">Periksa dulu apakah preview ini berisi peta, bukan putih kosong.</div><img id="snapshotPreview" alt="Preview snapshot peta"></div>
     <div id="log">Halaman siap. Tombol Bluetooth dan GPS tetap aktif walaupun library peta gagal dimuat.</div>
-    <div class="small">Gunakan Chrome Android melalui HTTPS. Hubungkan BLE dari tombol website, pilih HIRO-MAPS pada pemilih perangkat. Firmware receiver v0.2.4 menggunakan Write With Response + CRC32. ESP32 harus menampilkan [READY] HIRO-MAPS BLE receiver advertising.</div>
+    <div class="small">GPS Live memantau lokasi HP dan menggeser peta. Jika BLE tersambung, HIRO menerima snapshot peta otomatis maksimal satu kali setiap 12 detik dan hanya setelah posisi bergerak. Biarkan Chrome tetap terbuka dan layar HP menyala saat trial. Firmware receiver v0.2.4 menggunakan Write With Response + CRC32.</div>
   </section>
 </main>
 <script>
@@ -61,16 +68,28 @@
   const RX_UUID      = 'a4b10002-8c3a-4d4e-9b21-11a0b1000001';
   const BLE_NAME = 'HIRO-MAPS';
   const MAX_JPEG = 48 * 1024;
+  const LIVE_MIN_SEND_INTERVAL_MS = 12000; // batasi beban BLE saat tracking
+  const RECENTER_DISTANCE_METERS = 22;
   let previewUrl = null;
   const $ = id => document.getElementById(id);
   const log = message => { $('log').textContent = message; };
   const setDot = (id, state) => { $(id).className = 'dot' + (state === 'ok' ? ' ok' : state === 'err' ? ' err' : ''); };
   let map = null, mapReady = false, device = null, gattServer = null, rxCharacteristic = null, currentPosition = null;
+  let liveWatchId = null, liveActive = false, livePending = false, liveTimer = null;
+  let liveSending = false, manualSending = false, lastAutoSendAt = 0, wakeLock = null;
+  let lastTftPosition = null;
 
-  function statusBle(ok, text) { setDot('bleDot', ok ? 'ok' : ''); $('bleState').textContent = text; $('sendBtn').disabled = !ok || !mapReady || !currentPosition; }
+  function bleConnected() { return !!(rxCharacteristic && gattServer && gattServer.connected); }
+  function statusBle(ok, text) { setDot('bleDot', ok ? 'ok' : ''); $('bleState').textContent = text; refreshControls(); }
   function statusGps(ok, text) { setDot('gpsDot', ok ? 'ok' : 'err'); $('gpsState').textContent = text; }
   function statusMap(ok, text) { setDot('mapDot', ok ? 'ok' : 'err'); $('mapState').textContent = text; }
-  function refreshSendButton() { $('sendBtn').disabled = !(rxCharacteristic && gattServer && gattServer.connected && mapReady && currentPosition); }
+  function statusLive(text, ok) { $('liveState').textContent = text; setDot('liveDot', ok ? 'ok' : ''); }
+  function refreshControls() {
+    const connected = bleConnected();
+    $('sendBtn').disabled = !(connected && mapReady && currentPosition && !manualSending && !liveSending);
+    $('startLiveBtn').disabled = !(connected && mapReady && !liveActive);
+    $('stopLiveBtn').disabled = !liveActive;
+  }
 
   async function loadMapLibreModule() {
     // MapLibre GL JS v6 is ESM-only: dist/maplibre-gl.js no longer exists.
@@ -116,8 +135,8 @@
     map.addControl(new ml.AttributionControl({compact:true, customAttribution:'© OpenStreetMap · OpenMapTiles · OpenFreeMap'}), 'bottom-left');
     map.on('load', () => {
       mapReady = true; statusMap(true, 'Peta siap');
-      if (currentPosition) applyLocationToMap();
-      refreshSendButton(); log('Peta siap. Hubungkan HIRO dan ambil lokasi HP.');
+      if (currentPosition) applyLocationToMap(true);
+      refreshControls(); log('Peta siap. Hubungkan HIRO, ambil lokasi, lalu mulai GPS Live.');
     });
     map.on('error', e => {
       const msg = e && e.error && e.error.message ? e.error.message : 'Ada tile/style yang gagal dimuat';
@@ -126,7 +145,14 @@
     });
   }
 
-  function applyLocationToMap() {
+  function haversineMeters(a, b) {
+    if (!a || !b) return Infinity;
+    const rad = Math.PI / 180, dLat = (b.lat - a.lat) * rad, dLon = (b.lon - a.lon) * rad;
+    const q = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLon / 2) ** 2;
+    return 6371000 * 2 * Math.atan2(Math.sqrt(q), Math.sqrt(1 - q));
+  }
+
+  function applyLocationToMap(forceFollow = false) {
     if (!map || !mapReady || !currentPosition) return;
     const {lat, lon} = currentPosition;
     const feature = {type:'Feature', geometry:{type:'Point', coordinates:[lon,lat]}, properties:{}};
@@ -136,7 +162,35 @@
       map.addLayer({id:'hiro-location-halo',type:'circle',source:'hiro-location',paint:{'circle-radius':13,'circle-color':'#4285f4','circle-opacity':0.22}});
       map.addLayer({id:'hiro-location-dot',type:'circle',source:'hiro-location',paint:{'circle-radius':6,'circle-color':'#1a73e8','circle-stroke-width':3,'circle-stroke-color':'#ffffff'}});
     }
-    map.easeTo({center:[lon,lat],zoom:16,duration:900});
+    const center = map.getCenter();
+    const centerDistance = haversineMeters({lat:center.lat,lon:center.lng}, {lat,lon});
+    if (forceFollow || centerDistance >= RECENTER_DISTANCE_METERS) {
+      map.easeTo({center:[lon,lat], zoom:Math.max(16,map.getZoom()), duration:650});
+    }
+  }
+
+  function acceptPosition(pos, liveUpdate = false) {
+    const coords = pos.coords;
+    const next = {
+      lat: coords.latitude, lon: coords.longitude, accuracy: coords.accuracy || 0,
+      speed: Number.isFinite(coords.speed) && coords.speed >= 0 ? coords.speed : null,
+      heading: Number.isFinite(coords.heading) && coords.heading >= 0 ? coords.heading : null,
+      timestamp: pos.timestamp || Date.now()
+    };
+    const movedFromTft = lastTftPosition ? haversineMeters(lastTftPosition, next) : Infinity;
+    currentPosition = next;
+    statusGps(true, `±${Math.round(next.accuracy)} m`);
+    $('accuracyChip').textContent = `Akurasi: ±${Math.round(next.accuracy)} m` ;
+    $('speedChip').textContent = next.speed === null ? 'Kecepatan: --' : `Kecepatan: ${(next.speed * 3.6).toFixed(1)} km/jam` ;
+    applyLocationToMap(!liveUpdate);
+    refreshControls();
+    if (liveUpdate && liveActive) {
+      statusLive(bleConnected() ? 'Mengikuti GPS · auto TFT' : 'GPS aktif · BLE terputus', bleConnected());
+      if (movedFromTft >= 8) queueLiveSnapshot();
+      else if (!mapReady) log('GPS Live aktif. Menunggu mesin peta siap.');
+    } else {
+      log('Lokasi berhasil diperoleh. ' + (mapReady ? 'Peta dipusatkan ke lokasi HP.' : 'Menunggu mesin peta siap.'));
+    }
   }
 
   // Register controls FIRST. A missing MapLibre script must not disable GPS or BLE buttons.
@@ -145,9 +199,7 @@
     log('Meminta izin lokasi dari browser...');
     navigator.geolocation.getCurrentPosition(
       pos => {
-        currentPosition = {lat:pos.coords.latitude, lon:pos.coords.longitude, accuracy:pos.coords.accuracy};
-        statusGps(true, `±${Math.round(pos.coords.accuracy || 0)} m`); applyLocationToMap(); refreshSendButton();
-        log('Lokasi berhasil diperoleh. ' + (mapReady ? 'Peta dipusatkan ke lokasi HP.' : 'Menunggu mesin peta siap.'));
+        acceptPosition(pos, false);
       },
       err => { statusGps(false,'Gagal mengambil lokasi'); log('GPS error: ' + err.message + '. Aktifkan Location dan izin situs.'); },
       {enableHighAccuracy:true,timeout:20000,maximumAge:5000}
@@ -166,13 +218,13 @@
         throw new Error('Perangkat yang dipilih bernama ' + device.name + ', bukan ' + BLE_NAME + '. Pilih HIRO-MAPS.');
       }
       device.addEventListener('gattserverdisconnected', () => {
-        gattServer=null; rxCharacteristic=null; statusBle(false,'Terputus'); refreshSendButton(); log('BLE terputus. Tekan Hubungkan HIRO untuk menyambungkan kembali.');
+        gattServer=null; rxCharacteristic=null; statusBle(false,'Terputus'); if (liveActive) statusLive('GPS aktif · BLE terputus', false); log('BLE terputus. GPS Live tetap berjalan di HP, tetapi snapshot TFT menunggu koneksi kembali.');
       });
       log('Perangkat dipilih: ' + (device.name || BLE_NAME) + '. Membuka koneksi GATT...');
       gattServer = await device.gatt.connect();
       const service = await gattServer.getPrimaryService(SERVICE_UUID);
       rxCharacteristic = await service.getCharacteristic(RX_UUID);
-      statusBle(true, device.name || BLE_NAME); refreshSendButton();
+      statusBle(true, device.name || BLE_NAME); if (liveActive) { statusLive('GPS aktif · TFT tersambung', true); queueLiveSnapshot(); } refreshControls();
       log('Terhubung ke ' + (device.name || BLE_NAME) + '. Ambil lokasi, lalu kirim peta.');
     } catch (err) {
       statusBle(false,'Belum tersambung'); log('Koneksi BLE gagal: ' + (err && err.message ? err.message : err));
@@ -274,31 +326,115 @@
     return new Uint8Array(await blob.arrayBuffer());
   }
 
-  $('sendBtn').addEventListener('click', async () => {
-    $('sendBtn').disabled=true; $('progressBar').style.width='0%';
+  async function requestWakeLock() {
+    try { if ('wakeLock' in navigator && !wakeLock) wakeLock = await navigator.wakeLock.request('screen'); }
+    catch (err) { console.warn('Screen Wake Lock unavailable:', err); }
+  }
+  async function releaseWakeLock() {
+    try { if (wakeLock) { await wakeLock.release(); wakeLock = null; } } catch (_) { wakeLock = null; }
+  }
+
+  function queueLiveSnapshot() {
+    if (!liveActive || !bleConnected() || !mapReady) return;
+    livePending = true;
+    if (liveTimer || liveSending || manualSending) return;
+    const delay = Math.max(0, LIVE_MIN_SEND_INTERVAL_MS - (Date.now() - lastAutoSendAt));
+    liveTimer = setTimeout(async () => {
+      liveTimer = null;
+      if (!liveActive || !bleConnected() || !mapReady || !livePending || liveSending) return;
+      livePending = false;
+      liveSending = true;
+      lastAutoSendAt = Date.now();
+      statusLive('Mengirim peta ke TFT...', true);
+      try {
+        await transmitCurrentMap(true);
+        statusLive('GPS aktif · TFT diperbarui', true);
+      } catch (err) {
+        statusLive('GPS aktif · transfer gagal', false);
+        log('GPS Live tetap berjalan, tetapi transfer TFT gagal: ' + (err?.message || err));
+      } finally {
+        liveSending = false; refreshControls();
+        if (livePending && liveActive && bleConnected()) queueLiveSnapshot();
+      }
+    }, delay);
+  }
+
+  async function startLiveTracking() {
+    if (!navigator.geolocation) throw new Error('Geolocation tidak tersedia di browser ini.');
+    if (!mapReady) throw new Error('Mesin peta belum siap.');
+    if (!bleConnected()) throw new Error('Hubungkan HIRO melalui BLE terlebih dahulu.');
+    if (liveActive) return;
+    liveActive = true; livePending = false;
+    statusLive('Memulai GPS...', true); refreshControls();
+    await requestWakeLock();
+    liveWatchId = navigator.geolocation.watchPosition(
+      pos => acceptPosition(pos, true),
+      err => {
+        statusGps(false, 'GPS bermasalah');
+        statusLive('GPS error', false);
+        log('GPS Live error: ' + err.message + '. Periksa izin lokasi dan pengaturan Location HP.');
+      },
+      {enableHighAccuracy:true, timeout:20000, maximumAge:1500}
+    );
+    log('GPS Live aktif. Peta mengikuti lokasi HP; HIRO menerima pembaruan maksimal setiap 12 detik saat posisi berubah.');
+  }
+
+  async function stopLiveTracking() {
+    liveActive = false; livePending = false;
+    if (liveWatchId !== null) { navigator.geolocation.clearWatch(liveWatchId); liveWatchId = null; }
+    if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+    await releaseWakeLock();
+    statusLive('Tidak aktif', false); refreshControls();
+    log('GPS Live dihentikan. Lokasi terakhir tetap ditampilkan.');
+  }
+
+  $('startLiveBtn').addEventListener('click', async () => {
+    try { await startLiveTracking(); }
+    catch (err) { log('Tidak dapat memulai GPS Live: ' + (err?.message || err)); }
+  });
+  $('stopLiveBtn').addEventListener('click', stopLiveTracking);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && liveActive) requestWakeLock();
+    if (document.visibilityState === 'hidden' && liveActive) log('Chrome berada di latar belakang. Android dapat membatasi pembaruan GPS; biarkan halaman tetap terbuka untuk hasil terbaik.');
+  });
+
+  async function transmitCurrentMap(isAuto = false) {
+    if (manualSending || (liveSending && !isAuto)) throw new Error('Transfer peta sedang berjalan.');
+    manualSending = !isAuto;
+    if (!isAuto) { $('sendBtn').disabled = true; $('progressBar').style.width = '0%'; }
     try {
-      if (!rxCharacteristic || !gattServer || !gattServer.connected) throw new Error('Hubungkan HIRO melalui BLE dahulu.');
+      if (!bleConnected()) throw new Error('Hubungkan HIRO melalui BLE dahulu.');
       if (!currentPosition) throw new Error('Ambil lokasi HP dahulu.');
-      if (!mapReady) throw new Error('Mesin peta belum siap. Periksa status Mesin peta.');
-      log('Menyiapkan snapshot peta 240×280...');
-      const jpeg=await canvasToJpeg();
-      if (jpeg.length>MAX_JPEG) throw new Error(`JPEG ${jpeg.length} byte melebihi batas ${MAX_JPEG}. Zoom lebih dekat lalu coba lagi.`);
+      if (!mapReady) throw new Error('Mesin peta belum siap.');
+      if (!isAuto) log('Menyiapkan snapshot peta 240×280...');
+      const jpeg = await canvasToJpeg();
+      if (jpeg.length > MAX_JPEG) throw new Error(`JPEG ${jpeg.length} byte melebihi batas ${MAX_JPEG}. Zoom lebih dekat lalu coba lagi.`);
+      // Remember the GPS point represented by the latest TFT snapshot.
+      if (isAuto) lastTftPosition = currentPosition ? {...currentPosition} : null;
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       previewUrl = URL.createObjectURL(new Blob([jpeg], {type:'image/jpeg'}));
-      $('snapshotPreview').src = previewUrl;
-      $('snapshotBox').classList.add('show');
-      log(`Preview peta berhasil dibuat (${jpeg.length} byte). Memulai transfer BLE...`);
-      try {
-        await sendJpeg(jpeg, 128);
-      } catch (fastErr) {
-        console.warn('BLE write-with-response 128-byte chunks failed; retrying at MTU-23 safe size:', fastErr);
-        log('Paket besar ditolak/terlalu panjang. Mengulang transfer dengan paket kecil 15 byte...');
-        $('progressBar').style.width='0%';
+      $('snapshotPreview').src = previewUrl; $('snapshotBox').classList.add('show');
+      if (!isAuto) log(`Preview peta berhasil dibuat (${jpeg.length} byte). Memulai transfer BLE...`);
+      try { await sendJpeg(jpeg, 128); }
+      catch (fastErr) {
+        console.warn('BLE 128-byte chunks failed; retrying at safe 15-byte size:', fastErr);
+        if (!isAuto) log('Paket besar ditolak. Mengulang transfer dengan paket kecil 15 byte...');
+        $('progressBar').style.width = '0%';
         await sendJpeg(jpeg, 15);
       }
-      log(`Transfer selesai (${jpeg.length} byte). Periksa Serial Monitor: [MAP] END OK dan [MAP] Snapshot displayed successfully.`);
-    } catch(err) { log('Gagal mengirim peta: '+(err && err.message ? err.message : err)); }
-    finally { refreshSendButton(); }
+      if (!isAuto) log(`Transfer selesai (${jpeg.length} byte). Periksa TFT dan Serial Monitor.`);
+      return jpeg.length;
+    } finally {
+      if (!isAuto) {
+        manualSending = false; refreshControls();
+        if (livePending && liveActive && bleConnected()) queueLiveSnapshot();
+      }
+    }
+  }
+
+  $('sendBtn').addEventListener('click', async () => {
+    try { await transmitCurrentMap(false); }
+    catch (err) { log('Gagal mengirim peta: ' + (err?.message || err)); refreshControls(); }
   });
 
   // Load MapLibre v6 as an ES module. v6 no longer publishes a classic
@@ -315,6 +451,7 @@
     }
   })();
 
+  refreshControls();
   if (!window.isSecureContext) log('Peringatan: halaman tidak berjalan pada HTTPS. BLE dan lokasi membutuhkan HTTPS.');
 })();
 </script>
