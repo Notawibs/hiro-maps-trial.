@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220">
+  <title>HIRO Maps Trial</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.20.0/dist/maplibre-gl.css">
+  <style>
+    :root{color-scheme:dark;--bg:#0b1220;--panel:#131e2d;--line:#263549;--text:#eff5fc;--muted:#9fb0c4;--blue:#4285f4;--green:#36c98f;--red:#ff7272}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+    main{max-width:760px;margin:0 auto;padding:16px 14px 28px}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+    h1{font-size:21px;line-height:1.1;margin:0}.sub{font-size:12px;color:var(--muted);margin-top:5px}.pill{font-size:11px;color:#dce9fa;border:1px solid var(--line);padding:6px 9px;border-radius:99px;white-space:nowrap}
+    .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px;margin-bottom:12px}
+    .statusrow{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px}.statusrow+.statusrow{margin-top:8px}.muted{color:var(--muted)}
+    .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#718096;margin-right:7px}.dot.ok{background:var(--green)}.dot.err{background:var(--red)}
+    #mapwrap{position:relative;width:100%;max-width:420px;aspect-ratio:6/7;margin:0 auto;border-radius:16px;overflow:hidden;border:1px solid #33465e;background:#182333}
+    #map{position:absolute;inset:0}.mapbadge{position:absolute;z-index:3;left:9px;top:9px;background:#101b2add;padding:6px 9px;border-radius:9px;font-size:11px;pointer-events:none}.mapfoot{position:absolute;z-index:3;bottom:5px;right:7px;color:#263442;background:#ffffffd9;padding:2px 5px;border-radius:4px;font-size:9px;pointer-events:none}
+    .maplibregl-ctrl-group{border-radius:10px!important;overflow:hidden}.maplibregl-ctrl button{width:30px!important;height:30px!important}
+    .actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:12px}.actions button:last-child{grid-column:1/-1}
+    button{border:0;border-radius:12px;padding:13px 12px;background:#263c58;color:var(--text);font-weight:650;font-size:14px;cursor:pointer;min-height:46px}button.primary{background:var(--blue);color:white}button:disabled{opacity:.45;cursor:not-allowed}
+    #log{font-size:12px;color:var(--muted);white-space:pre-wrap;min-height:32px;margin:9px 2px 0}.small{font-size:11px;color:var(--muted);line-height:1.5;margin:10px 2px 0}
+    .progress{height:5px;background:#263549;border-radius:99px;overflow:hidden;margin-top:8px}.progress>i{display:block;width:0;height:100%;background:var(--green);transition:width .15s}
+    @media(min-width:600px){main{padding-top:24px}.actions{grid-template-columns:1fr 1fr 1fr}.actions button:last-child{grid-column:auto}}
+  </style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <div><h1>HIRO Maps Trial</h1><div class="sub">OpenStreetMap-style map → BLE → TFT 240×280</div></div>
+    <div class="pill">WEB TRIAL 0.2</div>
+  </header>
+  <section class="panel" aria-live="polite">
+    <div class="statusrow"><span><i id="bleDot" class="dot"></i>Bluetooth HIRO</span><b id="bleState">Belum tersambung</b></div>
+    <div class="statusrow"><span><i id="gpsDot" class="dot"></i>Lokasi HP</span><b id="gpsState">Belum diambil</b></div>
+  </section>
+  <div id="mapwrap">
+    <div id="map"></div>
+    <div class="mapbadge">PETA LIVE · LOKASI HP</div>
+    <div class="mapfoot">© OpenStreetMap · OpenMapTiles · OpenFreeMap</div>
+  </div>
+  <section class="panel" style="margin-top:12px">
+    <div class="actions">
+      <button id="connectBtn" class="primary">1. Hubungkan HIRO</button>
+      <button id="gpsBtn">2. Ambil lokasi HP</button>
+      <button id="sendBtn" disabled>3. Kirim peta ke TFT</button>
+    </div>
+    <div class="progress"><i id="progressBar"></i></div>
+    <div id="log">Buka halaman ini melalui Chrome Android menggunakan HTTPS. Nyalakan ESP32-S3 terlebih dahulu.</div>
+    <div class="small">Trial ini hanya menguji peta lokasi dan pengiriman gambar. Halaman harus tetap terbuka saat memakai GPS dan BLE. Navigasi rute, WhatsApp, dan Music belum termasuk.</div>
+  </section>
+</main>
+<script src="https://unpkg.com/maplibre-gl@6.20.0/dist/maplibre-gl.js"></script>
+<script>
+(() => {
+  'use strict';
+  const SERVICE_UUID = 'a4b10001-8c3a-4d4e-9b21-11a0b1000001';
+  const RX_UUID      = 'a4b10002-8c3a-4d4e-9b21-11a0b1000001';
+  const BLE_NAME = 'HIRO-MAPS';
+  const MAX_JPEG = 48 * 1024;
+  const $ = id => document.getElementById(id);
+  const log = message => { $('log').textContent = message; };
+  const setDot = (id, state) => { $(id).className = 'dot' + (state === 'ok' ? ' ok' : state === 'err' ? ' err' : ''); };
+  let map, device, gattServer, rxCharacteristic, currentPosition = null, locationWatch = null;
+
+  function statusBle(ok, text) { setDot('bleDot', ok ? 'ok' : ''); $('bleState').textContent = text; $('sendBtn').disabled = !ok; }
+  function statusGps(ok, text) { setDot('gpsDot', ok ? 'ok' : 'err'); $('gpsState').textContent = text; }
+
+  if (!window.maplibregl) { log('Gagal memuat MapLibre. Periksa koneksi internet lalu muat ulang halaman.'); return; }
+  map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/liberty',
+    center: [107.6098, -6.9147],
+    zoom: 15,
+    attributionControl: false,
+    preserveDrawingBuffer: true,
+    pitchWithRotate: false,
+    dragRotate: false
+  });
+  map.addControl(new maplibregl.NavigationControl({showCompass:false}), 'top-right');
+  map.addControl(new maplibregl.AttributionControl({compact:true, customAttribution:'© OpenStreetMap · OpenMapTiles · OpenFreeMap'}), 'bottom-left');
+  map.on('load', () => log('Peta siap. Tekan Ambil lokasi HP, lalu hubungkan HIRO.'));
+  map.on('error', e => { if (e && e.error) console.warn('MapLibre:', e.error); });
+
+  function setLocation(lat, lon, accuracy) {
+    currentPosition = {lat, lon, accuracy};
+    statusGps(true, `±${Math.round(accuracy || 0)} m`);
+    const feature = {type:'Feature', geometry:{type:'Point', coordinates:[lon,lat]}, properties:{}};
+    if (map.getSource('hiro-location')) map.getSource('hiro-location').setData(feature);
+    else {
+      map.addSource('hiro-location', {type:'geojson', data:feature});
+      map.addLayer({id:'hiro-location-halo',type:'circle',source:'hiro-location',paint:{'circle-radius':13,'circle-color':'#4285f4','circle-opacity':0.22}});
+      map.addLayer({id:'hiro-location-dot',type:'circle',source:'hiro-location',paint:{'circle-radius':6,'circle-color':'#1a73e8','circle-stroke-width':3,'circle-stroke-color':'#ffffff'}});
+    }
+    map.easeTo({center:[lon,lat],zoom:16,duration:900});
+  }
+
+  $('gpsBtn').addEventListener('click', () => {
+    if (!navigator.geolocation) { statusGps(false,'Geolocation tidak tersedia'); log('Browser tidak menyediakan GPS/geolocation.'); return; }
+    log('Meminta izin lokasi dari Chrome...');
+    navigator.geolocation.getCurrentPosition(
+      pos => { setLocation(pos.coords.latitude,pos.coords.longitude,pos.coords.accuracy); log('Lokasi HP berhasil diperoleh.'); },
+      err => { statusGps(false,'Gagal mengambil lokasi'); log('GPS error: ' + err.message + '. Pastikan Location aktif dan izin situs diberikan.'); },
+      {enableHighAccuracy:true,timeout:20000,maximumAge:5000}
+    );
+  });
+
+  $('connectBtn').addEventListener('click', async () => {
+    if (!navigator.bluetooth) { log('Web Bluetooth tidak tersedia. Gunakan Chrome Android terbaru melalui HTTPS.'); return; }
+    try {
+      log('Meminta izin Bluetooth. Pilih HIRO-MAPS pada daftar perangkat...');
+      device = await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE_UUID]}]});
+      device.addEventListener('gattserverdisconnected', () => { gattServer=null; rxCharacteristic=null; statusBle(false,'Terputus'); log('BLE terputus. Tekan Hubungkan HIRO untuk menyambungkan kembali.'); });
+      gattServer = await device.gatt.connect();
+      const service = await gattServer.getPrimaryService(SERVICE_UUID);
+      rxCharacteristic = await service.getCharacteristic(RX_UUID);
+      statusBle(true, device.name || BLE_NAME);
+      log('Terhubung ke ' + (device.name || BLE_NAME) + '. Ambil lokasi, lalu kirim peta.');
+    } catch (err) {
+      statusBle(false,'Belum tersambung');
+      log('Koneksi BLE gagal: ' + (err && err.message ? err.message : err));
+    }
+  });
+
+  function u32le(value) { return new Uint8Array([value & 255,(value>>>8)&255,(value>>>16)&255,(value>>>24)&255]); }
+  async function writePacket(bytes) {
+    if (!rxCharacteristic) throw new Error('BLE belum terhubung.');
+    if (rxCharacteristic.properties.writeWithoutResponse && rxCharacteristic.writeValueWithoutResponse) {
+      await rxCharacteristic.writeValueWithoutResponse(bytes);
+    } else if (rxCharacteristic.properties.write) {
+      await rxCharacteristic.writeValueWithResponse(bytes);
+    } else throw new Error('Karakteristik BLE tidak mendukung write.');
+  }
+  async function sendJpeg(jpeg, payloadSize) {
+    const start = new Uint8Array(5); start[0]=0x53; start.set(u32le(jpeg.length),1);
+    await writePacket(start);
+    let offset=0;
+    while(offset<jpeg.length) {
+      const len=Math.min(payloadSize,jpeg.length-offset);
+      const packet=new Uint8Array(5+len); packet[0]=0x44; packet.set(u32le(offset),1); packet.set(jpeg.subarray(offset,offset+len),5);
+      await writePacket(packet); offset+=len;
+      $('progressBar').style.width=(offset/jpeg.length*100).toFixed(1)+'%';
+      if ((offset/payloadSize|0)%12===0) await new Promise(r=>setTimeout(r,4));
+    }
+    await writePacket(new Uint8Array([0x45]));
+  }
+  async function canvasToJpeg() {
+    if (!map || !map.loaded()) throw new Error('Peta belum selesai dimuat.');
+    const src=map.getCanvas();
+    const out=document.createElement('canvas'); out.width=240; out.height=280;
+    const ctx=out.getContext('2d',{alpha:false});
+    ctx.fillStyle='#e8ece9'; ctx.fillRect(0,0,240,280);
+    ctx.drawImage(src,0,0,src.width,src.height,0,0,240,280);
+    // Burn in a small readable attribution line for the physical TFT.
+    ctx.fillStyle='rgba(255,255,255,0.88)'; ctx.fillRect(2,264,236,14);
+    ctx.fillStyle='#263442'; ctx.font='8px Arial,sans-serif'; ctx.fillText('© OpenStreetMap · OpenMapTiles · OpenFreeMap',5,274);
+    const blob=await new Promise(resolve=>out.toBlob(resolve,'image/jpeg',0.78));
+    if (!blob) throw new Error('Gagal mengubah peta menjadi JPEG.');
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  $('sendBtn').addEventListener('click', async () => {
+    $('sendBtn').disabled=true; $('progressBar').style.width='0%';
+    try {
+      if (!rxCharacteristic || !gattServer || !gattServer.connected) throw new Error('Hubungkan HIRO melalui BLE dahulu.');
+      if (!currentPosition) throw new Error('Ambil lokasi HP dahulu.');
+      log('Menyiapkan snapshot peta 240×280...');
+      await new Promise(resolve=>map.once('idle',resolve));
+      const jpeg=await canvasToJpeg();
+      if (jpeg.length>MAX_JPEG) throw new Error(`JPEG ${jpeg.length} byte melebihi batas ${MAX_JPEG}. Coba zoom lebih dekat atau ulangi.`);
+      log(`Snapshot siap (${jpeg.length} byte). Mengirim melalui BLE...`);
+      try {
+        await sendJpeg(jpeg,175);
+      } catch (fastErr) {
+        console.warn('BLE chunk 180 failed; retry with small chunks:',fastErr);
+        log('Mencoba ulang dengan paket BLE lebih kecil...');
+        $('progressBar').style.width='0%';
+        await sendJpeg(jpeg,15);
+      }
+      log(`Selesai. ${jpeg.length} byte dikirim. Periksa layar HIRO dan Serial Monitor ESP32.`);
+    } catch(err) {
+      log('Gagal mengirim peta: '+(err && err.message ? err.message : err));
+    } finally {
+      $('sendBtn').disabled=!(rxCharacteristic && gattServer && gattServer.connected);
+    }
+  });
+})();
+</script>
+</body>
+</html>
