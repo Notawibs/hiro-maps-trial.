@@ -28,7 +28,7 @@
 <main>
   <header class="top">
     <div><h1>HIRO Maps Trial</h1><div class="sub">OpenStreetMap-style map → BLE → TFT 240×280</div></div>
-    <div class="pill">WEB TRIAL 0.2.2 BLE FIX</div>
+    <div class="pill">WEB TRIAL 0.2.3 MAP + BLE FIX</div>
   </header>
   <section class="panel" aria-live="polite">
     <div class="statusrow"><span><i id="bleDot" class="dot"></i>Bluetooth HIRO</span><b id="bleState">Belum tersambung</b></div>
@@ -48,7 +48,7 @@
     </div>
     <div class="progress"><i id="progressBar"></i></div>
     <div id="log">Halaman siap. Tombol Bluetooth dan GPS tetap aktif walaupun library peta gagal dimuat.</div>
-    <div class="small">Gunakan Chrome Android melalui HTTPS. Hubungkan BLE dari tombol website, bukan dari menu Bluetooth Settings. ESP32 harus menampilkan [READY] HIRO-MAPS BLE receiver advertising.</div>
+    <div class="small">Gunakan Chrome Android melalui HTTPS. Hubungkan BLE dari tombol website, pilih HIRO-MAPS pada pemilih perangkat, bukan dari menu Bluetooth Settings. ESP32 harus menampilkan [READY] HIRO-MAPS BLE receiver advertising.</div>
   </section>
 </main>
 <script>
@@ -68,21 +68,38 @@
   function statusMap(ok, text) { setDot('mapDot', ok ? 'ok' : 'err'); $('mapState').textContent = text; }
   function refreshSendButton() { $('sendBtn').disabled = !(rxCharacteristic && gattServer && gattServer.connected && mapReady && currentPosition); }
 
-  function loadScript(url) {
-    return new Promise((resolve, reject) => {
-      const s = document.createElement('script'); s.src = url; s.onload = resolve; s.onerror = () => reject(new Error('Gagal memuat ' + url)); document.head.appendChild(s);
-    });
+  async function loadMapLibreModule() {
+    // MapLibre GL JS v6 is ESM-only: dist/maplibre-gl.js no longer exists.
+    // Use the .mjs module entry so its worker URL can be inferred correctly.
+    const urls = [
+      'https://cdn.jsdelivr.net/npm/maplibre-gl@6.20.0/dist/maplibre-gl.mjs',
+      'https://unpkg.com/maplibre-gl@6.20.0/dist/maplibre-gl.mjs'
+    ];
+    let lastError = null;
+    for (const url of urls) {
+      try {
+        const mod = await import(url);
+        if (!mod || typeof mod.Map !== 'function') throw new Error('Modul dimuat tetapi export Map tidak ditemukan');
+        window.maplibregl = mod;
+        return mod;
+      } catch (err) {
+        lastError = err;
+        console.warn('MapLibre ESM CDN gagal:', url, err);
+      }
+    }
+    throw new Error('MapLibre ESM gagal dimuat dari jsDelivr dan unpkg. Detail: ' + (lastError?.message || lastError));
   }
 
   function initMap() {
-    if (!window.maplibregl) throw new Error('MapLibre belum tersedia. Periksa jaringan/CDN.');
-    map = new maplibregl.Map({
+    const ml = window.maplibregl;
+    if (!ml || typeof ml.Map !== 'function') throw new Error('MapLibre belum tersedia. Periksa jaringan/CDN.');
+    map = new ml.Map({
       container: 'map', style: 'https://tiles.openfreemap.org/styles/liberty',
       center: [107.6098, -6.9147], zoom: 15, attributionControl: false,
       preserveDrawingBuffer: true, pitchWithRotate: false, dragRotate: false
     });
-    map.addControl(new maplibregl.NavigationControl({showCompass:false}), 'top-right');
-    map.addControl(new maplibregl.AttributionControl({compact:true, customAttribution:'© OpenStreetMap · OpenMapTiles · OpenFreeMap'}), 'bottom-left');
+    map.addControl(new ml.NavigationControl({showCompass:false}), 'top-right');
+    map.addControl(new ml.AttributionControl({compact:true, customAttribution:'© OpenStreetMap · OpenMapTiles · OpenFreeMap'}), 'bottom-left');
     map.on('load', () => {
       mapReady = true; statusMap(true, 'Peta siap');
       if (currentPosition) applyLocationToMap();
@@ -127,7 +144,13 @@
     if (!navigator.bluetooth) { log('Web Bluetooth tidak tersedia pada browser ini. Coba Chrome Android terbaru melalui HTTPS.'); return; }
     $('connectBtn').disabled = true; log('Membuka pemilih perangkat Bluetooth...');
     try {
-      device = await navigator.bluetooth.requestDevice({filters:[{name: BLE_NAME}], optionalServices:[SERVICE_UUID]});
+      // Discovery mode: show nearby BLE devices regardless of whether the
+      // peripheral's local name is present in the primary ADV or scan response.
+      // The user must choose the device named HIRO-MAPS in the browser chooser.
+      device = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:[SERVICE_UUID]});
+      if (device.name && device.name !== BLE_NAME) {
+        throw new Error('Perangkat yang dipilih bernama ' + device.name + ', bukan ' + BLE_NAME + '. Pilih HIRO-MAPS.');
+      }
       device.addEventListener('gattserverdisconnected', () => {
         gattServer=null; rxCharacteristic=null; statusBle(false,'Terputus'); refreshSendButton(); log('BLE terputus. Tekan Hubungkan HIRO untuk menyambungkan kembali.');
       });
@@ -190,16 +213,16 @@
     finally { refreshSendButton(); }
   });
 
-  // Load MapLibre with CDN fallback. Controls remain usable even if both CDNs fail.
+  // Load MapLibre v6 as an ES module. v6 no longer publishes a classic
+  // dist/maplibre-gl.js UMD bundle; attempting that URL always fails.
   (async () => {
-    statusMap(false, 'Memuat library...');
+    statusMap(false, 'Memuat MapLibre ESM...');
     try {
-      try { await loadScript('https://cdn.jsdelivr.net/npm/maplibre-gl@6.20.0/dist/maplibre-gl.js'); }
-      catch (firstError) { console.warn(firstError); await loadScript('https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/6.20.0/maplibre-gl.js'); }
+      await loadMapLibreModule();
       initMap();
     } catch(err) {
       statusMap(false, 'Library peta gagal');
-      log('Library peta tidak termuat. Coba refresh atau ganti jaringan. Tombol BLE/GPS masih bisa diuji. Detail: ' + err.message);
+      log('MapLibre tidak dapat dimuat. Periksa jaringan, blokir konten, atau coba Chrome versi terbaru. Detail: ' + err.message);
       console.error(err);
     }
   })();
