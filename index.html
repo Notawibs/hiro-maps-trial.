@@ -28,7 +28,7 @@
 <main>
   <header class="top">
     <div><h1>HIRO Maps Trial</h1><div class="sub">OpenStreetMap-style map → BLE → TFT 240×280</div></div>
-    <div class="pill">WEB TRIAL 0.2.1 FIX</div>
+    <div class="pill">WEB TRIAL 0.2.2 BLE FIX</div>
   </header>
   <section class="panel" aria-live="polite">
     <div class="statusrow"><span><i id="bleDot" class="dot"></i>Bluetooth HIRO</span><b id="bleState">Belum tersambung</b></div>
@@ -127,7 +127,7 @@
     if (!navigator.bluetooth) { log('Web Bluetooth tidak tersedia pada browser ini. Coba Chrome Android terbaru melalui HTTPS.'); return; }
     $('connectBtn').disabled = true; log('Membuka pemilih perangkat Bluetooth...');
     try {
-      device = await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE_UUID]}]});
+      device = await navigator.bluetooth.requestDevice({filters:[{name: BLE_NAME}], optionalServices:[SERVICE_UUID]});
       device.addEventListener('gattserverdisconnected', () => {
         gattServer=null; rxCharacteristic=null; statusBle(false,'Terputus'); refreshSendButton(); log('BLE terputus. Tekan Hubungkan HIRO untuk menyambungkan kembali.');
       });
