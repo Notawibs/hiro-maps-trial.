@@ -21,6 +21,8 @@
     button{border:0;border-radius:12px;padding:13px 12px;background:#263c58;color:var(--text);font-weight:650;font-size:14px;cursor:pointer;min-height:46px}button.primary{background:var(--blue);color:white}button:disabled{opacity:.45;cursor:not-allowed}
     #log{font-size:12px;color:var(--muted);white-space:pre-wrap;min-height:40px;margin:9px 2px 0}.small{font-size:11px;color:var(--muted);line-height:1.5;margin:10px 2px 0}
     .progress{height:5px;background:#263549;border-radius:99px;overflow:hidden;margin-top:8px}.progress>i{display:block;width:0;height:100%;background:var(--green);transition:width .15s}
+    #snapshotBox{display:none;margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:12px;background:#0e1928}
+    #snapshotBox.show{display:block}#snapshotPreview{display:block;width:120px;height:140px;object-fit:contain;background:#e8ece9;border-radius:8px;margin-top:8px}
     @media(min-width:600px){main{padding-top:24px}.actions{grid-template-columns:1fr 1fr 1fr}.actions button:last-child{grid-column:auto}}
   </style>
 </head>
@@ -28,7 +30,7 @@
 <main>
   <header class="top">
     <div><h1>HIRO Maps Trial</h1><div class="sub">OpenStreetMap-style map → BLE → TFT 240×280</div></div>
-    <div class="pill">WEB TRIAL 0.2.3 MAP + BLE FIX</div>
+    <div class="pill">WEB TRIAL 0.2.4 TFT + BLE FIX</div>
   </header>
   <section class="panel" aria-live="polite">
     <div class="statusrow"><span><i id="bleDot" class="dot"></i>Bluetooth HIRO</span><b id="bleState">Belum tersambung</b></div>
@@ -47,8 +49,9 @@
       <button id="sendBtn" disabled>3. Kirim peta ke TFT</button>
     </div>
     <div class="progress"><i id="progressBar"></i></div>
+    <div id="snapshotBox"><b>Preview gambar yang akan dikirim</b><div class="small">Periksa dulu apakah preview ini berisi peta, bukan putih kosong.</div><img id="snapshotPreview" alt="Preview snapshot peta"></div>
     <div id="log">Halaman siap. Tombol Bluetooth dan GPS tetap aktif walaupun library peta gagal dimuat.</div>
-    <div class="small">Gunakan Chrome Android melalui HTTPS. Hubungkan BLE dari tombol website, pilih HIRO-MAPS pada pemilih perangkat, bukan dari menu Bluetooth Settings. ESP32 harus menampilkan [READY] HIRO-MAPS BLE receiver advertising.</div>
+    <div class="small">Gunakan Chrome Android melalui HTTPS. Hubungkan BLE dari tombol website, pilih HIRO-MAPS pada pemilih perangkat. Firmware receiver v0.2.4 menggunakan Write With Response + CRC32. ESP32 harus menampilkan [READY] HIRO-MAPS BLE receiver advertising.</div>
   </section>
 </main>
 <script>
@@ -58,6 +61,7 @@
   const RX_UUID      = 'a4b10002-8c3a-4d4e-9b21-11a0b1000001';
   const BLE_NAME = 'HIRO-MAPS';
   const MAX_JPEG = 48 * 1024;
+  let previewUrl = null;
   const $ = id => document.getElementById(id);
   const log = message => { $('log').textContent = message; };
   const setDot = (id, state) => { $(id).className = 'dot' + (state === 'ok' ? ' ok' : state === 'err' ? ' err' : ''); };
@@ -166,20 +170,39 @@
   });
 
   function u32le(value) { return new Uint8Array([value & 255,(value>>>8)&255,(value>>>16)&255,(value>>>24)&255]); }
+  function crc32(bytes) {
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) {
+      crc ^= bytes[i];
+      for (let b = 0; b < 8; b++) crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
+    }
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
   async function writePacket(bytes) {
     if (!rxCharacteristic || !gattServer || !gattServer.connected) throw new Error('BLE belum terhubung melalui tombol website.');
-    if (rxCharacteristic.properties.writeWithoutResponse && rxCharacteristic.writeValueWithoutResponse) await rxCharacteristic.writeValueWithoutResponse(bytes);
-    else if (rxCharacteristic.properties.write) await rxCharacteristic.writeValueWithResponse(bytes);
-    else throw new Error('Karakteristik BLE tidak mendukung write.');
+    // Write With Response: setiap paket menunggu konfirmasi GATT dari ESP32.
+    // Ini lebih lambat daripada Write Without Response, tetapi menghindari paket hilang.
+    if (rxCharacteristic.properties.write && rxCharacteristic.writeValueWithResponse) {
+      await rxCharacteristic.writeValueWithResponse(bytes);
+    } else {
+      throw new Error('ESP32 tidak menyediakan GATT Write With Response. Upload receiver v0.2.4.');
+    }
   }
   async function sendJpeg(jpeg, payloadSize) {
-    const start=new Uint8Array(5); start[0]=0x53; start.set(u32le(jpeg.length),1); await writePacket(start);
-    let offset=0;
-    while(offset<jpeg.length) {
-      const len=Math.min(payloadSize,jpeg.length-offset), packet=new Uint8Array(5+len);
-      packet[0]=0x44; packet.set(u32le(offset),1); packet.set(jpeg.subarray(offset,offset+len),5);
-      await writePacket(packet); offset+=len; $('progressBar').style.width=(offset/jpeg.length*100).toFixed(1)+'%';
-      if ((offset/payloadSize|0)%12===0) await new Promise(r=>setTimeout(r,5));
+    const crc = crc32(jpeg);
+    // START: command + length + CRC32
+    const start = new Uint8Array(9); start[0] = 0x53;
+    start.set(u32le(jpeg.length), 1); start.set(u32le(crc), 5);
+    await writePacket(start);
+    let offset = 0, packetIndex = 0;
+    while (offset < jpeg.length) {
+      const len = Math.min(payloadSize, jpeg.length - offset);
+      const packet = new Uint8Array(5 + len);
+      packet[0] = 0x44; packet.set(u32le(offset), 1); packet.set(jpeg.subarray(offset, offset + len), 5);
+      await writePacket(packet);
+      offset += len; packetIndex++;
+      $('progressBar').style.width = (offset / jpeg.length * 100).toFixed(1) + '%';
+      if (packetIndex % 8 === 0) await new Promise(r => setTimeout(r, 2));
     }
     await writePacket(new Uint8Array([0x45]));
   }
@@ -205,10 +228,20 @@
       log('Menyiapkan snapshot peta 240×280...');
       const jpeg=await canvasToJpeg();
       if (jpeg.length>MAX_JPEG) throw new Error(`JPEG ${jpeg.length} byte melebihi batas ${MAX_JPEG}. Zoom lebih dekat lalu coba lagi.`);
-      log(`Snapshot siap (${jpeg.length} byte). Mengirim melalui BLE...`);
-      try { await sendJpeg(jpeg,175); }
-      catch (fastErr) { console.warn('BLE chunk retry:',fastErr); log('Mencoba ulang dengan paket BLE lebih kecil...'); $('progressBar').style.width='0%'; await sendJpeg(jpeg,15); }
-      log(`Selesai. ${jpeg.length} byte dikirim. Periksa TFT dan Serial Monitor ESP32.`);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = URL.createObjectURL(new Blob([jpeg], {type:'image/jpeg'}));
+      $('snapshotPreview').src = previewUrl;
+      $('snapshotBox').classList.add('show');
+      log(`Snapshot siap (${jpeg.length} byte, CRC32 ${crc32(jpeg).toString(16).toUpperCase()}). Periksa preview, lalu transfer dimulai...`);
+      try {
+        await sendJpeg(jpeg, 128);
+      } catch (fastErr) {
+        console.warn('BLE write-with-response 128-byte chunks failed; retrying at MTU-23 safe size:', fastErr);
+        log('Paket besar ditolak/terlalu panjang. Mengulang transfer dengan paket kecil 15 byte...');
+        $('progressBar').style.width='0%';
+        await sendJpeg(jpeg, 15);
+      }
+      log(`Transfer selesai (${jpeg.length} byte). Periksa Serial Monitor: [MAP] END OK dan [MAP] Snapshot displayed successfully.`);
     } catch(err) { log('Gagal mengirim peta: '+(err && err.message ? err.message : err)); }
     finally { refreshSendButton(); }
   });
