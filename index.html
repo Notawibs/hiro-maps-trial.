@@ -30,7 +30,7 @@
 <main>
   <header class="top">
     <div><h1>HIRO Maps Trial</h1><div class="sub">OpenStreetMap-style map → BLE → TFT 240×280</div></div>
-    <div class="pill">WEB TRIAL 0.2.4 TFT + BLE FIX</div>
+    <div class="pill">WEB TRIAL 0.2.5 SNAPSHOT FIX</div>
   </header>
   <section class="panel" aria-live="polite">
     <div class="statusrow"><span><i id="bleDot" class="dot"></i>Bluetooth HIRO</span><b id="bleState">Belum tersambung</b></div>
@@ -100,7 +100,17 @@
     map = new ml.Map({
       container: 'map', style: 'https://tiles.openfreemap.org/styles/liberty',
       center: [107.6098, -6.9147], zoom: 15, attributionControl: false,
-      preserveDrawingBuffer: true, pitchWithRotate: false, dragRotate: false
+      // MapLibre GL JS v5/v6 requires WebGL attributes inside this object.
+      // Without this, the map is visible on screen but canvas snapshots can be blank.
+      canvasContextAttributes: {
+        antialias: false,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: true,
+        failIfMajorPerformanceCaveat: false,
+        desynchronized: false,
+        contextType: 'webgl2'
+      },
+      pitchWithRotate: false, dragRotate: false
     });
     map.addControl(new ml.NavigationControl({showCompass:false}), 'top-right');
     map.addControl(new ml.AttributionControl({compact:true, customAttribution:'© OpenStreetMap · OpenMapTiles · OpenFreeMap'}), 'bottom-left');
@@ -185,7 +195,7 @@
     if (rxCharacteristic.properties.write && rxCharacteristic.writeValueWithResponse) {
       await rxCharacteristic.writeValueWithResponse(bytes);
     } else {
-      throw new Error('ESP32 tidak menyediakan GATT Write With Response. Upload receiver v0.2.4.');
+      throw new Error('ESP32 tidak menyediakan GATT Write With Response. Upload receiver v0.2.4 atau lebih baru.');
     }
   }
   async function sendJpeg(jpeg, payloadSize) {
@@ -206,16 +216,61 @@
     }
     await writePacket(new Uint8Array([0x45]));
   }
-  async function canvasToJpeg() {
-    if (!map || !mapReady || !map.loaded()) throw new Error('Peta belum selesai dimuat. Lihat status Mesin peta.');
+  async function waitForMapFrame() {
+    if (!map || !mapReady || !map.isStyleLoaded()) throw new Error('Style peta belum siap.');
+    // Ask MapLibre to render a fresh frame, then allow the browser compositor
+    // two animation frames before reading the WebGL canvas.
+    map.triggerRepaint();
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const src=map.getCanvas(), out=document.createElement('canvas'); out.width=240; out.height=280;
-    const ctx=out.getContext('2d',{alpha:false}); ctx.fillStyle='#e8ece9'; ctx.fillRect(0,0,240,280);
-    ctx.drawImage(src,0,0,src.width,src.height,0,0,240,280);
-    ctx.fillStyle='rgba(255,255,255,0.88)'; ctx.fillRect(2,264,236,14);
-    ctx.fillStyle='#263442'; ctx.font='8px Arial,sans-serif'; ctx.fillText('© OpenStreetMap · OpenMapTiles · OpenFreeMap',5,274);
-    const blob=await new Promise(resolve=>out.toBlob(resolve,'image/jpeg',0.78));
-    if (!blob) throw new Error('Gagal mengubah peta menjadi JPEG.');
+    if (!map.loaded()) {
+      await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Peta masih memuat tile; coba lagi sebentar.')), 10000);
+        map.once('idle', () => { clearTimeout(timeout); resolve(); });
+      });
+    }
+  }
+
+  async function canvasToJpeg() {
+    if (!map || !mapReady) throw new Error('Peta belum selesai dimuat. Lihat status Mesin peta.');
+    await waitForMapFrame();
+    const src = map.getCanvas();
+    if (!src || !src.width || !src.height) throw new Error('Canvas peta belum memiliki ukuran.');
+
+    const out = document.createElement('canvas');
+    out.width = 240; out.height = 280;
+    const ctx = out.getContext('2d', {alpha:false, willReadFrequently:true});
+    if (!ctx) throw new Error('Browser tidak dapat membuat canvas preview.');
+    ctx.fillStyle = '#e8ece9';
+    ctx.fillRect(0, 0, 240, 280);
+
+    try {
+      ctx.drawImage(src, 0, 0, src.width, src.height, 0, 0, 240, 280);
+    } catch (err) {
+      throw new Error('Tidak bisa membaca canvas WebGL peta: ' + (err?.message || err));
+    }
+
+    // Diagnose a blank WebGL snapshot rather than silently sending a white image.
+    const sample = ctx.getImageData(12, 12, 216, 240).data;
+    let min = 255, max = 0, nonBackground = 0;
+    for (let i = 0; i < sample.length; i += 4) {
+      const v = (sample[i] + sample[i + 1] + sample[i + 2]) / 3;
+      if (v < min) min = v;
+      if (v > max) max = v;
+      if (Math.abs(v - 232) > 8) nonBackground++;
+    }
+    if ((max - min) < 12 || nonBackground < 300) {
+      throw new Error('Snapshot canvas masih kosong/putih. Peta terlihat di halaman, tetapi browser belum menyimpan frame WebGL. Pastikan versi 0.2.5 sudah aktif lalu muat ulang halaman.');
+    }
+
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.fillRect(2, 264, 236, 14);
+    ctx.fillStyle = '#263442';
+    ctx.font = '8px Arial,sans-serif';
+    ctx.fillText('© OpenStreetMap · OpenMapTiles · OpenFreeMap', 5, 274);
+
+    const blob = await new Promise((resolve, reject) => {
+      out.toBlob(value => value ? resolve(value) : reject(new Error('Browser gagal membuat JPEG preview.')), 'image/jpeg', 0.78);
+    });
     return new Uint8Array(await blob.arrayBuffer());
   }
 
@@ -232,7 +287,7 @@
       previewUrl = URL.createObjectURL(new Blob([jpeg], {type:'image/jpeg'}));
       $('snapshotPreview').src = previewUrl;
       $('snapshotBox').classList.add('show');
-      log(`Snapshot siap (${jpeg.length} byte, CRC32 ${crc32(jpeg).toString(16).toUpperCase()}). Periksa preview, lalu transfer dimulai...`);
+      log(`Preview peta berhasil dibuat (${jpeg.length} byte). Memulai transfer BLE...`);
       try {
         await sendJpeg(jpeg, 128);
       } catch (fastErr) {
